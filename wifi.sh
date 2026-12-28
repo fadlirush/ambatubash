@@ -352,26 +352,212 @@ connect_via_netplan() {
   ok "Terhubung via netplan/networkd."
 }
 
+# ---------- Parsing & picker SSID ----------
+
+# nmcli -t meng-escape ':' -> '\:' dan '\' -> '\\'
+# Fungsi ini unescape satu field dengan benar (char-by-char)
+unescape_nmcli_field() {
+  local s="$1" out="" c
+  while [[ -n "$s" ]]; do
+    c="${s:0:1}"; s="${s:1}"
+    if [[ "$c" == '\' && -n "$s" ]]; then
+      out+="${s:0:1}"; s="${s:1}"
+    else
+      out+="$c"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# Output: "ssid<TAB>signal<TAB>security" per baris, terurut unik
+collect_ssids() {
+  if command -v nmcli >/dev/null 2>&1 && has_nm; then
+    # Parser manual: awk -F: akan salah untuk SSID ber-':'
+    nmcli -t -f SSID,SIGNAL,SECURITY dev wifi list ifname "$IFACE" 2>/dev/null \
+      | awk '
+          function split_escaped(line, arr,    n, cur, i, c, idx) {
+            n = length(line); cur = ""; idx = 0
+            for (i = 1; i <= n; i++) {
+              c = substr(line, i, 1)
+              if (c == "\\" && i < n) { cur = cur substr(line, i+1, 1); i++ }
+              else if (c == ":")      { idx++; arr[idx] = cur; cur = "" }
+              else                    { cur = cur c }
+            }
+            idx++; arr[idx] = cur
+            return idx
+          }
+          {
+            n = split_escaped($0, f)
+            if (n >= 3 && f[1] != "") {
+              sec = f[3]
+              for (i = 4; i <= n; i++) sec = sec ":" f[i]
+              print f[1] "\t" f[2] "\t" sec
+            }
+          }
+        ' | sort -u
+  elif command -v iw >/dev/null 2>&1; then
+    iw dev "$IFACE" scan 2>/dev/null | awk '
+      function flush() {
+        if (ssid != "")
+          printf "%s\t%s\t%s\n", ssid, sig, (sec == "" ? "OPEN" : sec)
+        ssid = ""; sig = ""; sec = ""
+      }
+      /^BSS /          { flush(); next }
+      /^[ \t]*signal:/ { split($0, a, ":"); sig = a[2]; gsub(/[ \t]/,"",sig); sub(/ .*/,"",sig) }
+      /^[ \t]*SSID:/   { sub(/^[ \t]*SSID:[ \t]*/,""); ssid = $0 }
+      /RSN:/           { sec = "WPA2/3" }
+      /WPA:/           { if (sec == "") sec = "WPA" }
+      /capability:/    { if ($0 !~ /Privacy/ && sec == "") sec = "OPEN" }
+      END              { flush() }
+    ' | awk -F'\t' 'NF>=3 && $1!=""' | sort -u
+  fi
+}
+
+# Bersihkan karakter kontrol untuk display (SSID bisa aneh)
+sanitize_label() {
+  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177' | cut -c1-50
+}
+
+# Arrow-key picker pure bash. Echo index ke stdout.
+pick_arrow() {
+  local prompt="$1"; shift
+  local -a items=("$@")
+  local n=${#items[@]}
+  (( n > 0 )) || return 1
+  local sel=0 key rest lines=0 i
+
+  tput civis 2>/dev/null || true
+  while true; do
+    (( lines > 0 )) && printf '\033[%dA' "$lines"
+    printf '\033[2K%s\n' "$prompt"
+    for ((i=0; i<n; i++)); do
+      if (( i == sel )); then
+        printf '\033[2K\033[7m ▶ %s \033[0m\n' "${items[$i]}"
+      else
+        printf '\033[2K   %s\n' "${items[$i]}"
+      fi
+    done
+    printf '\033[2K   [↑/↓ pilih, Enter konfirmasi, q batal]\n'
+    lines=$(( n + 2 ))
+
+    IFS= read -rsn1 key || key=""
+    case "$key" in
+      $'\x1b')
+        IFS= read -rsn2 -t 0.05 rest || rest=""
+        case "$rest" in
+          '[A') (( sel > 0 )) && (( sel-- )) || true ;;
+          '[B') (( sel < n-1 )) && (( sel++ )) || true ;;
+        esac
+        ;;
+      ''|$'\n'|$'\r') break ;;
+      k) (( sel > 0 )) && (( sel-- )) || true ;;
+      j) (( sel < n-1 )) && (( sel++ )) || true ;;
+      q|Q) tput cnorm 2>/dev/null || true; printf '\033[%dB' "$lines"; return 1 ;;
+    esac
+  done
+  tput cnorm 2>/dev/null || true
+  printf '\033[%dB' "$lines"
+  echo "$sel"
+}
+
+# Set global SSID & SEC. Return 0 jika dipilih, 1 jika batal.
+pick_ssid() {
+  local -a raw=("$@")
+  local -a ssids=() secs=() labels=()
+  local line s sig sec
+
+  for line in "${raw[@]}"; do
+    IFS=$'\t' read -r s sig sec <<< "$line"
+    [[ -z "$s" ]] && continue
+    ssids+=("$s")
+    secs+=("$sec")
+    labels+=("$(sanitize_label "$s")   [${sig:-?} dBm · ${sec:-OPEN}]")
+  done
+  ssids+=("__MANUAL__"); secs+=(""); labels+=("(Ketik SSID manual / hidden)")
+
+  local choice=""
+
+  # 1. dialog
+  if command -v dialog >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+    local -a m=() i
+    for ((i=0; i<${#labels[@]}; i++)); do m+=("$i" "${labels[$i]}"); done
+    if choice=$(dialog --stdout --title "Pilih SSID Wi-Fi" \
+        --menu "Navigasi: ↑/↓, Enter=pilih, Esc=batal" 0 0 0 "${m[@]}") && [[ -n "$choice" ]]; then
+      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
+    fi
+    return 1
+  fi
+
+  # 2. whiptail
+  if command -v whiptail >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+    local -a m=() i
+    for ((i=0; i<${#labels[@]}; i++)); do m+=("$i" "${labels[$i]}"); done
+    if choice=$(whiptail --title "Pilih SSID Wi-Fi" \
+        --menu "Navigasi: ↑/↓, Enter=pilih, Esc=batal" 0 0 0 "${m[@]}" 3>&1 1>&2 2>&3) \
+       && [[ -n "$choice" ]]; then
+      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
+    fi
+    return 1
+  fi
+
+  # 3. pure bash arrow picker
+  if [[ -t 0 ]]; then
+    if choice=$(pick_arrow "Pilih SSID Wi-Fi:" "${labels[@]}") && [[ -n "$choice" ]]; then
+      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
+    fi
+    return 1
+  fi
+
+  # 4. non-tty: numbered menu
+  local i
+  for ((i=0; i<${#labels[@]}; i++)); do
+    printf '  [%d] %s\n' "$i" "${labels[$i]}"
+  done
+  read -r -p "Pilih nomor: " choice || return 1
+  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 0 && choice < ${#ssids[@]} )); then
+    SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
+  fi
+  return 1
+}
+
 # ---------- Main ----------
 ip link set "$IFACE" up 2>/dev/null || true
 show_current_wifi
 echo ""
 
+# Rescan dulu
 if command -v nmcli >/dev/null 2>&1 && has_nm; then
   nmcli dev wifi rescan ifname "$IFACE" 2>/dev/null || true
   sleep 2
-  echo "=== Daftar SSID (NetworkManager) ==="
-  nmcli -f IN-USE,SSID,SIGNAL,SECURITY dev wifi list ifname "$IFACE" 2>/dev/null || true
-elif command -v iw >/dev/null 2>&1; then
-  echo "=== Scan SSID pada ${IFACE} ==="
-  iw dev "$IFACE" scan 2>/dev/null \
-    | awk '/SSID:/{$1=""; sub(/^ /,""); if(length($0)) print " - " $0}' \
-    | sort -u || true
 fi
 
 echo ""
-read -r -p "Masukkan SSID Wi-Fi tujuan: " SSID || true
+echo "=== Memilih SSID Wi-Fi ==="
+mapfile -t SSID_LIST < <(collect_ssids)
+
+SSID=""; SEC=""
+if (( ${#SSID_LIST[@]} > 0 )); then
+  if ! pick_ssid "${SSID_LIST[@]}"; then
+    echo "[!] Dibatalkan oleh user."
+    exit 1
+  fi
+else
+  echo "[!] Tidak ada SSID terdeteksi; masukkan manual."
+  read -r -p "SSID: " SSID || true
+fi
+
+# Jika user pilih "(Ketik SSID manual / hidden)"
+if [[ "${SSID:-}" == "__MANUAL__" ]]; then
+  read -r -p "Masukkan SSID: " SSID || true
+fi
 [[ -z "${SSID:-}" ]] && die "SSID tidak boleh kosong."
+
+# Info keamanan — bantu user tahu harus isi password atau tidak
+if [[ -z "${SEC:-}" || "${SEC}" == "OPEN" ]]; then
+  echo "[*] SSID tampak terbuka (tanpa enkripsi); kosongkan password jika memang OPEN."
+else
+  echo "[*] Keamanan terdeteksi: ${SEC}"
+fi
 
 read -r -s -p "Masukkan Password Wi-Fi (kosongkan jika Open): " PSK || true
 echo ""
