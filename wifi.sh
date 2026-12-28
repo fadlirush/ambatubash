@@ -3,31 +3,89 @@ set -euo pipefail
 umask 077
 
 # ============================================================
-# wifi-headless-connectv2.sh (fixed)
-# Koneksi Wi-Fi headless via NetworkManager atau netplan/networkd
+# ganti-ip-v3.sh
+# Ganti konfigurasi IP (statik/DHCP) physical NIC — Ethernet only
+# Aman untuk Linux Mint + k3s + Docker + Tailscale
 # ============================================================
 
-BACKUP_DIR="/var/backups/netplan-sppg"
-LOG_FILE="/var/log/wifi-headless-connect.log"
-LOCK_FILE="/var/lock/wifi-headless-connect.lock"
+BACKUP_DIR="/var/backups/ganti-ip"
+LOG_FILE="/var/log/ganti-ip.log"
+LOCK_FILE="/var/lock/ganti-ip.lock"
 
+# ---------- Helpers ----------
 die()  { echo "[!] $*" >&2; exit 1; }
 info() { echo "[INFO] $*"; }
 ok()   { echo "[OK] $*"; }
+warn() { echo "[WARN] $*" >&2; }
 
-# ---------- Argumen ----------
-IFACE="${1:-}"
-HIDDEN=0
+require_val() {
+  [[ -n "${2:-}" && "${2}" != -* ]] || die "Opsi $1 membutuhkan nilai"
+}
+
+usage() {
+  cat <<'EOF'
+Penggunaan: sudo ganti-ip-v3.sh [OPSI] [INTERFACE]
+
+Aksi:
+  (tanpa)          Mode interaktif
+  --status         Tampilkan status IP interface saat ini
+  --list           Daftar physical NIC Ethernet yang eligible
+  --reset          Hapus konfigurasi yang dibuat script ini
+
+Mode IP:
+  --static         Set IP statik (perlu --ips, opsional --gw dan --dns)
+  --dhcp           Set DHCP
+
+Argumen mode statik:
+  --ips <CSV>      Daftar CIDR, mis. "192.168.1.50/24,192.168.1.51/24"
+  --gw  <IP>       Gateway IPv4 (opsional)
+  --dns <CSV>      DNS, mis. "1.1.1.1,8.8.8.8" (opsional)
+
+Opsi umum:
+  --dry-run        Tampilkan rencana tanpa menerapkan
+  -y, --yes        Jangan minta konfirmasi
+  -h, --help       Bantuan ini
+
+Contoh:
+  sudo ganti-ip-v3.sh enp1s0
+  sudo ganti-ip-v3.sh enp1s0 --static --ips 192.168.1.50/24 --gw 192.168.1.1 --dns 1.1.1.1,8.8.8.8
+  sudo ganti-ip-v3.sh enp1s0 --dhcp
+  sudo ganti-ip-v3.sh --list
+  sudo ganti-ip-v3.sh --reset
+EOF
+}
+
+# ---------- CLI state ----------
+IFACE=""
+ACTION="interactive"      # interactive | status | list | reset
+IP_MODE=""                # static | dhcp (kosong = tanya interaktif)
+IPS_ARG=""
+GW_ARG=""
+DNS_ARG=""
+DRY_RUN=0
+ASSUME_YES=0
+
+# ---------- Arg parsing ----------
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --hidden) HIDDEN=1; shift ;;
-    --)       shift; break ;;
-    -*)       die "Opsi tidak dikenal: $1" ;;
-    *)        [[ -z "$IFACE" ]] && IFACE="$1"; shift ;;
+    --status)  ACTION="status"; shift ;;
+    --list)    ACTION="list"; shift ;;
+    --reset)   ACTION="reset"; shift ;;
+    --static)  IP_MODE="static"; shift ;;
+    --dhcp)    IP_MODE="dhcp"; shift ;;
+    --ips)     require_val "$1" "${2:-}"; IPS_ARG="$2"; shift 2 ;;
+    --gw)      require_val "$1" "${2:-}"; GW_ARG="$2"; shift 2 ;;
+    --dns)     require_val "$1" "${2:-}"; DNS_ARG="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -y|--yes)  ASSUME_YES=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --)        shift; break ;;
+    -*)        die "Opsi tidak dikenal: $1" ;;
+    *)         [[ -z "$IFACE" ]] && IFACE="$1"; shift ;;
   esac
 done
 
-[[ $EUID -eq 0 ]] || die "Jalankan dengan sudo: sudo bash $0 [interface] [--hidden]"
+[[ $EUID -eq 0 ]] || die "Jalankan dengan sudo: sudo $0"
 
 # ---------- Lock ----------
 mkdir -p "$(dirname "$LOCK_FILE")"
@@ -60,536 +118,420 @@ validate_cidr() {
   validate_ipv4 "$ip"
 }
 
-# ---------- Pilih interface ----------
-if [[ -z "${IFACE}" ]]; then
-  IFACE="$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2; exit}')"
-fi
-if [[ -z "${IFACE}" ]]; then
-  IFACE="$(ls /sys/class/net 2>/dev/null | awk '/^wl/{print; exit}')"
-fi
-if [[ -z "${IFACE}" || ! -d "/sys/class/net/${IFACE}" ]]; then
-  die "Interface Wi-Fi tidak ditemukan."
-fi
-
-mkdir -p "${BACKUP_DIR}"
-
-# ---------- Helper nmcli ----------
+# ---------- Detection ----------
 has_nm() {
-  command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null
+  command -v nmcli >/dev/null 2>&1 \
+    && systemctl is-active --quiet NetworkManager 2>/dev/null
 }
 
-# Sanitasi nama koneksi dari SSID (hindari ':' yang merusak nmcli -t)
-safe_con_name() {
-  local ssid="$1" s h
-  s="$(printf '%s' "$ssid" | tr -c 'a-zA-Z0-9._-' '_' | cut -c1-40)"
-  h="$(printf '%s' "$ssid" | sha256sum | cut -c1-8)"
-  printf 'sppg-wifi-%s-%s' "$s" "$h"
+has_networkd() {
+  systemctl is-active --quiet systemd-networkd 2>/dev/null
 }
 
-# Daftar semua profil wifi (bukan hanya yang aktif)
-all_wifi_profiles() {
-  nmcli -t -f NAME,TYPE con show 2>/dev/null \
-    | awk -F: '$2=="wifi" || $2=="802-11-wireless" {print $1}'
+nm_manages_iface() {
+  local iface="$1"
+  nmcli -t -f DEVICE,STATE device status 2>/dev/null \
+    | awk -F: -v dev="$iface" '$1==dev && $2!="unmanaged" && $2!="" {found=1} END{exit !found}'
 }
 
-# ---------- Tampilan status ----------
-show_current_wifi() {
-  local cur_ssid="" cur_ip="" cur_state="DISCONNECTED"
-  cur_ip="$(ip -4 -o addr show dev "${IFACE}" 2>/dev/null | awk '{print $4}' | paste -sd ', ' -)"
+# Physical NIC: punya symlink 'device' di sysfs, atau phy80211 untuk Wi-Fi
+is_physical_interface() {
+  local iface="$1"
+  [[ -e "/sys/class/net/${iface}/device" ]] && return 0
+  [[ -e "/sys/class/net/${iface}/phy80211" ]] && return 0
+  return 1
+}
 
-  if has_nm; then
-    cur_ssid="$(nmcli -g GENERAL.CONNECTION device show "$IFACE" 2>/dev/null | head -n1 || true)"
-    [[ "$cur_ssid" == "--" ]] && cur_ssid=""
-    cur_state="$(nmcli -t -f device,state dev status 2>/dev/null | awk -F: -v dev="$IFACE" '$1==dev {print $2; exit}')"
-  elif command -v iwgetid >/dev/null 2>&1; then
-    cur_ssid="$(iwgetid -r "$IFACE" 2>/dev/null || true)"
-  elif command -v wpa_cli >/dev/null 2>&1; then
-    cur_ssid="$(wpa_cli -i "$IFACE" status 2>/dev/null | awk -F= '/^ssid=/{print $2; exit}' || true)"
+interface_is_wifi() {
+  local iface="$1"
+  [[ -d "/sys/class/net/${iface}/wireless" ]] && return 0
+  [[ -e "/sys/class/net/${iface}/phy80211" ]] && return 0
+  [[ "$iface" == wl* || "$iface" == wlan* ]] && return 0
+  return 1
+}
+
+normalize_iface() {
+  echo "${1%%@*}"
+}
+
+# ---------- Interface listing / selection ----------
+list_eligible_ifaces() {
+  local cand
+  while IFS= read -r cand; do
+    [[ -z "$cand" ]] && continue
+    is_physical_interface "$cand" || continue
+    interface_is_wifi "$cand" && continue
+    local state ip
+    state=$(ip -br link show dev "$cand" 2>/dev/null | awk '{print $2}')
+    ip=$(ip -4 -o addr show dev "$cand" 2>/dev/null | awk '{print $4}' | paste -sd ', ' -)
+    printf "  %-12s state=%-8s ip=%s\n" "$cand" "${state:-?}" "${ip:-<none>}"
+  done < <(ip -br link show | awk -F'[[:space:]]+' '$1 ~ /@/ { sub(/@.*/, "", $1) } NF { print $1 }')
+}
+
+pick_iface() {
+  if [[ -n "$IFACE" ]]; then
+    IFACE="$(normalize_iface "$IFACE")"
+    ip link show dev "$IFACE" >/dev/null 2>&1 || die "Interface tidak ada: $IFACE"
+    is_physical_interface "$IFACE" \
+      || die "Interface $IFACE bukan physical NIC (bridge/veth/CNI/docker?). Ditolak untuk keselamatan."
+    interface_is_wifi "$IFACE" \
+      && die "Interface $IFACE adalah Wi-Fi. Script ini hanya untuk Ethernet. Gunakan wifi.sh untuk Wi-Fi."
+    return
   fi
 
-  echo "=== Status Wi-Fi Saat Ini ==="
-  echo "Interface : $IFACE"
-  echo "State     : ${cur_state:-UNKNOWN}"
-  echo "SSID Aktif: ${cur_ssid:-<tidak terhubung>}"
-  echo "IPv4      : ${cur_ip:-<belum ada IP>}"
-}
-
-# ---------- Karantina netplan konflik ----------
-quarantine_conflicting_netplan() {
-  local stamp moved=0 f base
-  stamp="$(date +%Y%m%d-%H%M%S)"
-  mkdir -p "${BACKUP_DIR}/conflict-${stamp}"
-
-  shopt -s nullglob
-  for f in /etc/netplan/*.yaml; do
-    base="$(basename "$f")"
-    # Lewati file export NM bila backend NM
-    has_nm && [[ "$base" == 90-NM-*.yaml ]] && continue
-
-    # Match nama interface yang di-escape agar '.' tidak jadi wildcard
-    if grep -qE "(^|[[:space:]])${IFACE//./\\.}:|name:[[:space:]]*\"?${IFACE//./\\.}\"?" "$f" 2>/dev/null; then
-      if grep -qE "ethernets:|renderer:[[:space:]]*networkd" "$f" 2>/dev/null \
-         || [[ "$base" == "99-wifi-sppg.yaml" ]]; then
-        mv "$f" "${BACKUP_DIR}/conflict-${stamp}/"
-        info "Memindahkan konflik netplan: $base -> ${BACKUP_DIR}/conflict-${stamp}/"
-        moved=1
-      fi
+  local picked="" first_up="" cand
+  while IFS= read -r cand; do
+    [[ -z "$cand" ]] && continue
+    is_physical_interface "$cand" || continue
+    interface_is_wifi "$cand" && continue
+    local state
+    state=$(ip -br link show dev "$cand" 2>/dev/null | awk '{print $2}')
+    if [[ "$state" == "UP" && -z "$first_up" ]]; then
+      first_up="$cand"
     fi
-  done
-  shopt -u nullglob
+    [[ -z "$picked" ]] && picked="$cand"
+  done < <(ip -br link show | awk -F'[[:space:]]+' '$1 ~ /@/ { sub(/@.*/, "", $1) } NF { print $1 }')
 
-  (( moved )) && info "Backup konflik: ${BACKUP_DIR}/conflict-${stamp}/"
+  [[ -n "$first_up" ]] && picked="$first_up"
+
+  if [[ -z "$picked" ]]; then
+    die "Tidak ada physical NIC Ethernet terdeteksi. Jalankan --list atau sebut manual.
+       Contoh: sudo $0 enp1s0"
+  fi
+  IFACE="$picked"
 }
 
-# ---------- YAML escape (aman untuk double-quoted YAML) ----------
-escape_yaml() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\t'/\\t}"
-  printf '%s' "$s"
-}
-
-# ---------- Diagnosa ----------
-diagnose_wifi_failure() {
-  local ssid="$1"
-  local log_snippet=""
-
-  if command -v journalctl >/dev/null 2>&1; then
-    log_snippet="$(journalctl -u NetworkManager -u wpa_supplicant -u systemd-networkd \
-      --since "60 seconds ago" --no-pager 2>/dev/null | tail -n 60 || true)"
-  fi
-
-  echo ""
-  echo "=== Diagnosa Kegagalan Wi-Fi (${ssid}) ==="
-
-  if command -v rfkill >/dev/null 2>&1 && rfkill list wifi 2>/dev/null | grep -qiE "blocked: yes|hard blocked: yes"; then
-    echo "[ERROR: RFKILL] Wi-Fi terblokir. Coba: rfkill unblock wifi"
-    return
-  fi
-
-  if echo "$log_snippet" | grep -qiE "4-way handshake|reason=15|secrets were required|no secrets|wrong key|auth.*failed|deauthenticat.*ieee80211_reason=2|4way"; then
-    echo "[ERROR: KEMUNGKINAN PASSWORD SALAH / AUTH GAGAL]"
-    echo "  Cek password, tipe keamanan (WPA2/WPA3-SAE), atau MAC filtering di router."
-    return
-  fi
-
-  if echo "$log_snippet" | grep -qiE "ssid.*not found|no network|association.*timeout|scan.*fail"; then
-    echo "[ERROR: SSID / SINYAL] AP '${ssid}' tidak merespons atau sinyal terlalu lemah."
-    return
-  fi
-
-  if echo "$log_snippet" | grep -qiE "dhcp.*timeout|ip-config|no lease|dhcp4.*fail"; then
-    echo "[ERROR: DHCP / IP GAGAL] Terhubung ke AP, tapi tidak dapat IPv4. Coba mode Static."
-    return
-  fi
-
-  if echo "$log_snippet" | grep -qiE "invalid yaml|failed to generate"; then
-    echo "[ERROR: YAML NETPLAN INVALID] Jalankan: sudo netplan generate"
-    return
-  fi
-
-  echo "[ERROR: UMUM] Cuplikan log terakhir:"
-  if [[ -n "$log_snippet" ]]; then
-    echo "$log_snippet" | tail -n 15
+# ---------- Status ----------
+show_status() {
+  local iface="$1"
+  echo "=== Status: $iface ==="
+  echo "Physical NIC   : $(is_physical_interface "$iface" && echo yes || echo no)"
+  echo "Wi-Fi          : $(interface_is_wifi "$iface" && echo yes || echo no)"
+  echo "Link state     : $(ip -br link show dev "$iface" 2>/dev/null | awk '{print $2}')"
+  echo "MAC            : $(cat "/sys/class/net/${iface}/address" 2>/dev/null || echo '?')"
+  echo "IPv4 (current) : $(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | paste -sd ', ' - || true)"
+  echo "IPv6 (current) : $(ip -6 -o addr show dev "$iface" scope global 2>/dev/null | awk '{print $4}' | paste -sd ', ' - || true)"
+  if has_nm && nm_manages_iface "$iface"; then
+    echo "Backend        : NetworkManager"
+    local nm_con
+    nm_con=$(nmcli -g GENERAL.CONNECTION device show "$iface" 2>/dev/null | head -n1 || true)
+    [[ "$nm_con" == "--" ]] && nm_con="<none>"
+    echo "NM connection  : ${nm_con:-<none>}"
+  elif has_networkd; then
+    echo "Backend        : systemd-networkd (netplan)"
+    local npfile
+    npfile=$(grep -lE "^[[:space:]]+${iface}:[[:space:]]*$" /etc/netplan/*.yaml 2>/dev/null | tr '\n' ' ' || true)
+    echo "Netplan files  : ${npfile:-<none>}"
   else
-    echo "  (journalctl tidak tersedia; cek /var/log/syslog atau dmesg | tail -n 20)"
+    echo "Backend        : (NM dan networkd tidak terdeteksi)"
   fi
 }
 
-# ---------- Nonaktifkan autoconnect profil wifi lama ----------
-disable_other_autoconnect() {
-  local new_conn="$1" old
-  while IFS= read -r old; do
-    [[ -z "$old" || "$old" == "$new_conn" ]] && continue
-    nmcli con modify "$old" connection.autoconnect no 2>/dev/null || true
-    info "Menonaktifkan autoconnect profil lama: $old"
-  done < <(all_wifi_profiles)
+# ---------- SSH guard ----------
+warn_if_ssh_interface() {
+  local iface="$1"
+  [[ -n "${SSH_CONNECTION:-}" ]] || return 0
+  local server_ip
+  server_ip=$(awk '{print $3}' <<< "$SSH_CONNECTION")
+  [[ -n "$server_ip" ]] || return 0
+
+  if ip -o addr show dev "$iface" 2>/dev/null | grep -qF " ${server_ip}/"; then
+    warn "Anda SSH lewat interface $iface (server IP: $server_ip)."
+    warn "Perubahan bisa memutus sesi ini!"
+    warn "Netplan path: jendela 'try' 30 dtk — tidak menekan ENTER = revert otomatis."
+    if (( ! ASSUME_YES )); then
+      read -r -p "Lanjutkan? (y/N): " yn || yn="N"
+      [[ "$yn" == [yY] ]] || die "Dibatalkan oleh user."
+    fi
+  fi
 }
 
-# ---------- Koneksi via NetworkManager ----------
-connect_via_nm() {
-  local ssid="$1" psk="$2" mode="$3" static_ip="$4" gw="$5" dns_raw="$6"
-  local con_name out
+# ---------- Backend: NetworkManager ----------
+disable_other_eth_autoconnect() {
+  local new_conn="$1" con
+  while IFS= read -r con; do
+    [[ -z "$con" || "$con" == "$new_conn" ]] && continue
+    local type con_if
+    type=$(nmcli -g connection.type con show "$con" 2>/dev/null || true)
+    [[ "$type" == "802-3-ethernet" ]] || continue
+    con_if=$(nmcli -g connection.interface-name con show "$con" 2>/dev/null || true)
+    [[ "$con_if" == "$IFACE" ]] || continue
+    nmcli con modify "$con" connection.autoconnect no 2>/dev/null || true
+    info "Autoconnect dinonaktifkan: $con"
+  done < <(nmcli -t -f NAME con show 2>/dev/null)
+}
 
-  con_name="$(safe_con_name "$ssid")"
-  info "Nama profil NM: $con_name"
+apply_via_nm() {
+  local mode="$1"; shift || true
+  local -a ips=("$@")
 
-  # Hapus profil lama dengan nama sama agar kredensial tidak bentrok
+  local con_name="sppg-eth-${IFACE}"
+  local gw="${GW_ARG:-}" dns="${DNS_ARG:-}"
+  local out
+
   if nmcli -g NAME con show 2>/dev/null | grep -qxF "$con_name"; then
     nmcli con delete "$con_name" >/dev/null 2>&1 || true
     info "Menghapus profil lama: $con_name"
   fi
 
-  nmcli dev wifi rescan ifname "$IFACE" 2>/dev/null || true
-  sleep 2
-
-  local hidden_args=()
-  (( HIDDEN )) && hidden_args=(hidden yes)
-
-  if [[ "$mode" == "2" ]]; then
-    # Mode STATIC: buat profil dulu, baru up (hindari DHCP sementara)
-    local dns_nm
-    dns_nm="$(echo "$dns_raw" | tr ',' ' ' | xargs || true)"
-
-    if ! out=$(nmcli con add type wifi con-name "$con_name" ifname "$IFACE" \
-              ssid "$ssid" 2>&1); then
-      echo "$out"
-      diagnose_wifi_failure "$ssid"
-      return 1
-    fi
-
-    if [[ -n "$psk" ]]; then
-      nmcli con modify "$con_name" wifi-sec.key-mgmt wpa-psk 2>/dev/null || true
-      # Password dikirim via stdin (--) agar tidak tampil di ps
-      if ! out=$(printf '%s' "$psk" | nmcli --ask con modify "$con_name" wifi-sec.psk 2>&1); then
-        echo "$out"
-        nmcli con delete "$con_name" >/dev/null 2>&1 || true
-        diagnose_wifi_failure "$ssid"
-        return 1
-      fi
-    fi
-
-    nmcli con modify "$con_name" ipv4.method manual ipv4.addresses "$static_ip"
-    [[ -n "$gw" ]]     && nmcli con modify "$con_name" ipv4.gateway "$gw"
-    [[ -n "$dns_nm" ]] && nmcli con modify "$con_name" ipv4.dns "$dns_nm"
-
-    if ! out=$(nmcli con up "$con_name" 2>&1); then
-      echo "$out"
-      diagnose_wifi_failure "$ssid"
-      return 1
-    fi
-  else
-    # Mode DHCP
-    if [[ -n "$psk" ]]; then
-      if ! out=$(nmcli dev wifi connect "$ssid" ifname "$IFACE" \
-                name "$con_name" password "$psk" "${hidden_args[@]}" 2>&1); then
-        echo "$out"
-        diagnose_wifi_failure "$ssid"
-        return 1
-      fi
+  if (( DRY_RUN )); then
+    info "[DRY-RUN] Akan membuat NM connection '$con_name' pada $IFACE:"
+    echo "  type         : ethernet"
+    if [[ "$mode" == "static" ]]; then
+      echo "  ipv4.method  : manual"
+      echo "  ipv4.addr    : ${ips[*]}"
+      [[ -n "$gw"  ]] && echo "  ipv4.gateway : $gw"
+      [[ -n "$dns" ]] && echo "  ipv4.dns     : $dns"
     else
-      if ! out=$(nmcli dev wifi connect "$ssid" ifname "$IFACE" \
-                name "$con_name" "${hidden_args[@]}" 2>&1); then
-        echo "$out"
-        diagnose_wifi_failure "$ssid"
-        return 1
-      fi
+      echo "  ipv4.method  : auto"
     fi
+    return 0
   fi
 
-  disable_other_autoconnect "$con_name"
-  ok "Terhubung via NetworkManager dengan profil: $con_name"
+  if ! out=$(nmcli con add type ethernet con-name "$con_name" ifname "$IFACE" 2>&1); then
+    echo "$out"
+    die "nmcli con add gagal; konfigurasi lama dipertahankan."
+  fi
+
+  if [[ "$mode" == "static" ]]; then
+    local addr_csv
+    addr_csv=$(printf '%s,' "${ips[@]}"); addr_csv="${addr_csv%,}"
+    nmcli con modify "$con_name" ipv4.method manual ipv4.addresses "$addr_csv"
+    [[ -n "$gw"  ]] && nmcli con modify "$con_name" ipv4.gateway "$gw"
+    [[ -n "$dns" ]] && nmcli con modify "$con_name" ipv4.dns "$(echo "$dns" | tr ',' ' ' | xargs)"
+  else
+    nmcli con modify "$con_name" ipv4.method auto
+  fi
+
+  if ! out=$(nmcli con up "$con_name" 2>&1); then
+    echo "$out"
+    warn "nmcli con up gagal. Menghapus profil yang baru."
+    nmcli con delete "$con_name" >/dev/null 2>&1 || true
+    die "Perubahan dibatalkan; konfigurasi lama tetap."
+  fi
+
+  disable_other_eth_autoconnect "$con_name"
+  ok "Terhubung via NetworkManager: $con_name"
+
+  # Verifikasi ringan
+  if [[ "$mode" == "static" && ${#ips[@]} -gt 0 ]]; then
+    local expected="${ips[0]%/*}"
+    sleep 1
+    if ! ip -4 -o addr show dev "$IFACE" 2>/dev/null | grep -qF "$expected/"; then
+      warn "IP $expected belum muncul pada $IFACE. Cek: ip -br a show $IFACE"
+    fi
+  fi
 }
 
-# ---------- Koneksi via Netplan/networkd ----------
-connect_via_netplan() {
-  local ssid="$1" psk="$2" mode="$3" static_ip="$4" gw="$5" dns_raw="$6"
-  local netplan_file="/etc/netplan/99-wifi-sppg.yaml"
-  local ssid_esc psk_esc
+# ---------- Backend: netplan/networkd ----------
+backup_netplan() {
+  local stamp="$1"
+  mkdir -p "$BACKUP_DIR/netplan-${stamp}"
+  if compgen -G "/etc/netplan/*.yaml" >/dev/null; then
+    cp -a /etc/netplan/*.yaml "$BACKUP_DIR/netplan-${stamp}/"
+    tar -czf "${BACKUP_DIR}/netplan-${stamp}.tar.gz" -C /etc/netplan . 2>/dev/null || true
+    info "Backup netplan: ${BACKUP_DIR}/netplan-${stamp}.tar.gz"
+  fi
+}
 
-  quarantine_conflicting_netplan
-  ssid_esc="$(escape_yaml "$ssid")"
-  psk_esc="$(escape_yaml "$psk")"
+write_netplan_yaml() {
+  local mode="$1"; shift || true
+  local -a ips=("$@")
+  local gw="${GW_ARG:-}" dns="${DNS_ARG:-}"
+  local out_file="/etc/netplan/90-ganti-ip-${IFACE}.yaml"
 
   {
     echo "network:"
     echo "  version: 2"
     echo "  renderer: networkd"
-    echo "  wifis:"
+    echo "  ethernets:"
     echo "    ${IFACE}:"
-    echo "      optional: true"
-    if [[ "$mode" == "2" ]]; then
+    if [[ "$mode" == "static" ]]; then
       echo "      dhcp4: false"
       echo "      addresses:"
-      echo "        - ${static_ip}"
+      for ip in "${ips[@]}"; do echo "        - ${ip}"; done
       if [[ -n "$gw" ]]; then
         echo "      routes:"
         echo "        - to: default"
         echo "          via: ${gw}"
       fi
-      if [[ -n "$dns_raw" ]]; then
+      if [[ -n "$dns" ]]; then
         echo "      nameservers:"
         echo "        addresses:"
-        echo "$dns_raw" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk 'NF{printf "          - %s\n", $0}'
+        echo "$dns" | tr ',' '\n' | awk 'NF{printf "          - %s\n", $0}'
       fi
     else
       echo "      dhcp4: true"
     fi
-    echo "      access-points:"
-    echo "        \"${ssid_esc}\":"
-    if [[ -n "$psk" ]]; then
-      echo "          password: \"${psk_esc}\""
-    fi
-    (( HIDDEN )) && echo "          hidden: true"
-  } > "$netplan_file"
+  } > "$out_file"
+  chmod 600 "$out_file"
+  echo "$out_file"
+}
 
-  chmod 600 "$netplan_file"
+warn_conflicts() {
+  local out_file="$1"
+  local others
+  others=$(grep -lE "^[[:space:]]+${IFACE}:[[:space:]]*$" /etc/netplan/*.yaml 2>/dev/null \
+           | grep -vxF "$out_file" || true)
+  if [[ -n "$others" ]]; then
+    warn "Interface $IFACE juga didefinisikan di file lain:"
+    echo "$others" | sed 's/^/      /'
+    warn "File $out_file (90-*) akan menimpa karena prioritas lebih tinggi."
+  fi
+}
 
-  if ! netplan generate 2>/tmp/netplan-gen.err; then
-    echo "[!] netplan generate gagal:"
-    cat /tmp/netplan-gen.err
-    diagnose_wifi_failure "$ssid"
-    return 1
+apply_via_netplan() {
+  local mode="$1"; shift || true
+  local -a ips=("$@")
+
+  local stamp out_file
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  backup_netplan "$stamp"
+
+  out_file=$(write_netplan_yaml "$mode" "${ips[@]+"${ips[@]}"}")
+  warn_conflicts "$out_file"
+  info "Menulis: $out_file"
+  sed 's/^/    /' "$out_file"
+
+  if (( DRY_RUN )); then
+    info "[DRY-RUN] Akan menjalankan netplan generate + try. File dihapus bila gagal."
+    return 0
   fi
 
-  if ! netplan try --help 2>&1 | grep -q -- '--timeout'; then
-    info "netplan versi lama tanpa --timeout; pakai mode default."
-    if ! netplan try; then
-      diagnose_wifi_failure "$ssid"
-      return 1
-    fi
+  if ! netplan generate 2>/tmp/ganti-ip-gen.err; then
+    warn "netplan generate gagal:"
+    cat /tmp/ganti-ip-gen.err
+    rm -f "$out_file"
+    die "Perubahan dibatalkan; file dihapus."
+  fi
+
+  # netplan try murni — TIDAK ada fallback 'netplan apply'
+  local try_ok=0
+  if netplan try --help 2>&1 | grep -q -- '--timeout'; then
+    if netplan try --timeout 30; then try_ok=1; fi
   else
-    if ! netplan try --timeout 30; then
-      echo "[!] netplan try gagal atau di-revert oleh user."
-      diagnose_wifi_failure "$ssid"
-      return 1
-    fi
+    if netplan try; then try_ok=1; fi
   fi
 
-  ok "Terhubung via netplan/networkd."
+  if (( ! try_ok )); then
+    warn "netplan try di-revert atau gagal."
+    warn "Menghapus $out_file agar tidak dipakai saat reboot."
+    rm -f "$out_file"
+    netplan generate >/dev/null 2>&1 || true
+    die "Perubahan dibatalkan; konfigurasi lama tetap berlaku."
+  fi
+
+  ok "netplan apply berhasil dan dikonfirmasi."
 }
 
-# ---------- Parsing & picker SSID ----------
+# ---------- Reset ----------
+do_reset() {
+  local removed=0 f con
 
-# nmcli -t meng-escape ':' -> '\:' dan '\' -> '\\'
-# Fungsi ini unescape satu field dengan benar (char-by-char)
-unescape_nmcli_field() {
-  local s="$1" out="" c
-  while [[ -n "$s" ]]; do
-    c="${s:0:1}"; s="${s:1}"
-    if [[ "$c" == '\' && -n "$s" ]]; then
-      out+="${s:0:1}"; s="${s:1}"
-    else
-      out+="$c"
-    fi
+  for f in /etc/netplan/90-ganti-ip-*.yaml; do
+    [[ -f "$f" ]] || continue
+    info "Akan dihapus: $f"
+    (( ! DRY_RUN )) && rm -f "$f"
+    removed=1
   done
-  printf '%s' "$out"
-}
 
-# Output: "ssid<TAB>signal<TAB>security" per baris, terurut unik
-collect_ssids() {
-  if command -v nmcli >/dev/null 2>&1 && has_nm; then
-    # Parser manual: awk -F: akan salah untuk SSID ber-':'
-    nmcli -t -f SSID,SIGNAL,SECURITY dev wifi list ifname "$IFACE" 2>/dev/null \
-      | awk '
-          function split_escaped(line, arr,    n, cur, i, c, idx) {
-            n = length(line); cur = ""; idx = 0
-            for (i = 1; i <= n; i++) {
-              c = substr(line, i, 1)
-              if (c == "\\" && i < n) { cur = cur substr(line, i+1, 1); i++ }
-              else if (c == ":")      { idx++; arr[idx] = cur; cur = "" }
-              else                    { cur = cur c }
-            }
-            idx++; arr[idx] = cur
-            return idx
-          }
-          {
-            n = split_escaped($0, f)
-            if (n >= 3 && f[1] != "") {
-              sec = f[3]
-              for (i = 4; i <= n; i++) sec = sec ":" f[i]
-              print f[1] "\t" f[2] "\t" sec
-            }
-          }
-        ' | sort -u
-  elif command -v iw >/dev/null 2>&1; then
-    iw dev "$IFACE" scan 2>/dev/null | awk '
-      function flush() {
-        if (ssid != "")
-          printf "%s\t%s\t%s\n", ssid, sig, (sec == "" ? "OPEN" : sec)
-        ssid = ""; sig = ""; sec = ""
-      }
-      /^BSS /          { flush(); next }
-      /^[ \t]*signal:/ {
-        sig = $0
-        sub(/^[^:]*:[ \t]*/, "", sig)     # buang prefix "signal:"
-        sub(/[ \t]*dBm.*/, "", sig)        # buang satuan & sisa
-      }
-      /^[ \t]*SSID:/   { sub(/^[ \t]*SSID:[ \t]*/,""); ssid = $0 }
-      /RSN:/           { sec = "WPA2/3" }
-      /WPA:/           { if (sec == "") sec = "WPA" }
-      /capability:/    { if ($0 !~ /Privacy/ && sec == "") sec = "OPEN" }
-      END              { flush() }
-    ' | awk -F'\t' 'NF>=3 && $1!=""' | sort -u
-  fi
-}
-
-# Bersihkan karakter kontrol untuk display (SSID bisa aneh)
-sanitize_label() {
-  printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\177' | cut -c1-50
-}
-
-# Arrow-key picker pure bash. Echo index ke stdout.
-# Arrow-key picker pure bash. Menu → stderr, hasil (index) → stdout.
-pick_arrow() {
-  local prompt="$1"; shift
-  local -a items=("$@")
-  local n=${#items[@]}
-  (( n > 0 )) || return 1
-  local sel=0 key rest lines=0 i
-
-  # Semua output menu ke stderr, karena caller pakai $(pick_arrow ...)
-  tput civis >&2 2>/dev/null || true
-  while true; do
-    (( lines > 0 )) && printf '\033[%dA' "$lines" >&2
-    printf '\033[2K%s\n' "$prompt" >&2
-    for ((i=0; i<n; i++)); do
-      if (( i == sel )); then
-        printf '\033[2K\033[7m ▶ %s \033[0m\n' "${items[$i]}" >&2
-      else
-        printf '\033[2K   %s\n' "${items[$i]}" >&2
-      fi
-    done
-    printf '\033[2K   [↑/↓ pilih, Enter konfirmasi, q batal]\n' >&2
-    lines=$(( n + 2 ))
-
-    IFS= read -rsn1 key || key=""
-    case "$key" in
-      $'\x1b')
-        IFS= read -rsn2 -t 0.1 rest || rest=""
-        case "$rest" in
-          '[A') (( sel > 0 )) && (( sel-- )) || true ;;
-          '[B') (( sel < n-1 )) && (( sel++ )) || true ;;
-        esac
-        ;;
-      ''|$'\n'|$'\r') break ;;
-      k) (( sel > 0 )) && (( sel-- )) || true ;;
-      j) (( sel < n-1 )) && (( sel++ )) || true ;;
-      q|Q)
-        tput cnorm >&2 2>/dev/null || true
-        printf '\033[%dA\033[J' "$lines" >&2   # bersihkan menu
-        return 1 ;;
-    esac
-  done
-  tput cnorm >&2 2>/dev/null || true
-  printf '\033[%dA\033[J' "$lines" >&2   # kembali ke atas menu, bersihkan
-  echo "$sel"
-}
-
-declare -g SSID="" SEC=""
-# Set global SSID & SEC. Return 0 jika dipilih, 1 jika batal.
-pick_ssid() {
-  local -a raw=("$@")
-  local -a ssids=() secs=() labels=()
-  local line s sig sec
-
-  for line in "${raw[@]}"; do
-    IFS=$'\t' read -r s sig sec <<< "$line"
-    [[ -z "$s" ]] && continue
-    ssids+=("$s")
-    secs+=("$sec")
-    labels+=("$(sanitize_label "$s")   [${sig:-?} dBm · ${sec:-OPEN}]")
-  done
-  ssids+=("__MANUAL__"); secs+=(""); labels+=("(Ketik SSID manual / hidden)")
-
-  local choice=""
-
-  # 1. dialog
-  if command -v dialog >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
-    local -a m=() i
-    for ((i=0; i<${#labels[@]}; i++)); do m+=("$i" "${labels[$i]}"); done
-    if choice=$(dialog --stdout --title "Pilih SSID Wi-Fi" \
-        --menu "Navigasi: ↑/↓, Enter=pilih, Esc=batal" 0 0 0 "${m[@]}") && [[ -n "$choice" ]]; then
-      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
-    fi
-    return 1
+  if has_nm; then
+    while IFS= read -r con; do
+      [[ "$con" == sppg-eth-* ]] || continue
+      if [[ -n "$IFACE" && "$con" != "sppg-eth-${IFACE}" ]]; then continue; fi
+      info "Akan dihapus NM connection: $con"
+      (( ! DRY_RUN )) && nmcli con delete "$con" >/dev/null 2>&1 || true
+      removed=1
+    done < <(nmcli -t -f NAME con show 2>/dev/null)
   fi
 
-  # 2. whiptail
-  if command -v whiptail >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
-    local -a m=() i
-    for ((i=0; i<${#labels[@]}; i++)); do m+=("$i" "${labels[$i]}"); done
-    if choice=$(whiptail --title "Pilih SSID Wi-Fi" \
-        --menu "Navigasi: ↑/↓, Enter=pilih, Esc=batal" 0 0 0 "${m[@]}" 3>&1 1>&2 2>&3) \
-       && [[ -n "$choice" ]]; then
-      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
-    fi
-    return 1
+  (( removed == 0 )) && { info "Tidak ada yang perlu dihapus."; return 0; }
+
+  if (( DRY_RUN )); then
+    info "[DRY-RUN] Tidak melakukan perubahan."
+    return 0
   fi
 
-  # 3. pure bash arrow picker
-  if [[ -t 0 ]]; then
-    if choice=$(pick_arrow "Pilih SSID Wi-Fi:" "${labels[@]}") && [[ -n "$choice" ]]; then
-      SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
-    fi
-    return 1
+  if has_networkd; then
+    netplan generate 2>/dev/null || true
+    netplan apply 2>/dev/null || true
   fi
-
-  # 4. non-tty: numbered menu
-  local i
-  for ((i=0; i<${#labels[@]}; i++)); do
-    printf '  [%d] %s\n' "$i" "${labels[$i]}"
-  done
-  read -r -p "Pilih nomor: " choice || return 1
-  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 0 && choice < ${#ssids[@]} )); then
-    SSID="${ssids[$choice]}"; SEC="${secs[$choice]}"; return 0
+  if has_nm; then
+    systemctl restart NetworkManager 2>/dev/null || true
   fi
-  return 1
+  ok "Reset selesai. Verifikasi: ip -br a && nmcli device status"
 }
 
 # ---------- Main ----------
-ip link set "$IFACE" up 2>/dev/null || true
-show_current_wifi
+case "$ACTION" in
+  list)
+    echo "=== Physical NIC Ethernet yang eligible ==="
+    list_eligible_ifaces
+    echo ""
+    echo "(Interface Wi-Fi tidak ditampilkan; gunakan wifi.sh untuk Wi-Fi)"
+    exit 0
+    ;;
+  status)
+    pick_iface
+    show_status "$IFACE"
+    exit 0
+    ;;
+  reset)
+    do_reset
+    exit 0
+    ;;
+esac
+
+pick_iface
+show_status "$IFACE"
 echo ""
 
-# Rescan dulu
-if command -v nmcli >/dev/null 2>&1 && has_nm; then
-  nmcli dev wifi rescan ifname "$IFACE" 2>/dev/null || true
-  sleep 2
+warn_if_ssh_interface "$IFACE"
+
+# Interactive prompt bila mode belum ditentukan
+if [[ -z "$IP_MODE" ]]; then
+  echo "Mode IP:"
+  echo "  [1] Static (IP tetap, multi-IP didukung)"
+  echo "  [2] DHCP (otomatis dari server)"
+  read -r -p "Pilih (1/2): " choice || choice=""
+  case "$choice" in
+    1) IP_MODE="static" ;;
+    2) IP_MODE="dhcp" ;;
+    *) die "Pilihan tidak valid." ;;
+  esac
 fi
 
-echo ""
-echo "=== Memilih SSID Wi-Fi ==="
-mapfile -t SSID_LIST < <(collect_ssids)
-
-# SSID=""; SEC=""
-if (( ${#SSID_LIST[@]} > 0 )); then
-  if ! pick_ssid "${SSID_LIST[@]}"; then
-    echo "[!] Dibatalkan oleh user."
-    exit 1
+# Mode static: kumpulkan & validasi
+declare -a IPS=()
+if [[ "$IP_MODE" == "static" ]]; then
+  if [[ -z "$IPS_ARG" ]]; then
+    read -r -p "Daftar IPv4/CIDR (pisah koma, mis. 192.168.1.50/24): " IPS_ARG || true
   fi
-else
-  echo "[!] Tidak ada SSID terdeteksi; masukkan manual."
-  read -r -p "SSID: " SSID || true
-fi
+  [[ -n "$IPS_ARG" ]] || die "Daftar IP tidak boleh kosong."
 
-# Jika user pilih "(Ketik SSID manual / hidden)"
-if [[ "${SSID:-}" == "__MANUAL__" ]]; then
-  read -r -p "Masukkan SSID: " SSID || true
-fi
-[[ -z "${SSID:-}" ]] && die "SSID tidak boleh kosong."
+  IFS=',' read -ra raw_ips <<< "$IPS_ARG"
+  for raw in "${raw_ips[@]}"; do
+    raw="$(echo "$raw" | tr -d '[:space:]')"
+    [[ -z "$raw" ]] && continue
+    validate_cidr "$raw" || die "CIDR tidak valid: $raw"
+    IPS+=("$raw")
+  done
+  (( ${#IPS[@]} > 0 )) || die "Tidak ada IP valid."
 
-# Info keamanan — bantu user tahu harus isi password atau tidak
-if [[ -z "${SEC:-}" || "${SEC}" == "OPEN" ]]; then
-  echo "[*] SSID tampak terbuka (tanpa enkripsi); kosongkan password jika memang OPEN."
-else
-  echo "[*] Keamanan terdeteksi: ${SEC}"
-fi
-
-read -r -s -p "Masukkan Password Wi-Fi (kosongkan jika Open): " PSK || true
-echo ""
-
-echo "Mode IP: [1] DHCP (default)  [2] Static IP"
-read -r -p "Pilih (1/2): " IP_MODE || true
-IP_MODE="${IP_MODE:-1}"
-
-STATIC_IP="" GATEWAY="" DNS_RAW=""
-if [[ "$IP_MODE" == "2" ]]; then
-  read -r -p "IPv4/CIDR (contoh 192.168.1.50/24): " STATIC_IP || true
-  read -r -p "Gateway IPv4 (kosongkan jika tidak perlu): " GATEWAY || true
-  read -r -p "DNS (pisah koma, contoh 1.1.1.1,8.8.8.8): " DNS_RAW || true
-
-  validate_cidr "$STATIC_IP" || die "IPv4/CIDR tidak valid: $STATIC_IP"
-  if [[ -n "$GATEWAY" ]]; then
-    GATEWAY="$(echo "$GATEWAY" | tr -d '[:space:]')"
-    validate_ipv4 "$GATEWAY" || die "Gateway tidak valid: $GATEWAY"
+  if [[ -z "$GW_ARG" ]]; then
+    read -r -p "Gateway IPv4 (kosongkan jika tidak perlu): " GW_ARG || true
   fi
-  if [[ -n "$DNS_RAW" ]]; then
-    IFS=',' read -ra dns_arr <<< "$DNS_RAW"
-    for d in "${dns_arr[@]}"; do
+  if [[ -n "$GW_ARG" ]]; then
+    GW_ARG="$(echo "$GW_ARG" | tr -d '[:space:]')"
+    validate_ipv4 "$GW_ARG" || die "Gateway tidak valid: $GW_ARG"
+  fi
+
+  if [[ -z "$DNS_ARG" ]]; then
+    read -r -p "DNS (pisah koma, kosongkan jika tidak perlu): " DNS_ARG || true
+  fi
+  if [[ -n "$DNS_ARG" ]]; then
+    IFS=',' read -ra raw_dns <<< "$DNS_ARG"
+    for d in "${raw_dns[@]}"; do
       d="$(echo "$d" | tr -d '[:space:]')"
       [[ -z "$d" ]] && continue
       validate_ipv4 "$d" || die "DNS tidak valid: $d"
@@ -597,18 +539,23 @@ if [[ "$IP_MODE" == "2" ]]; then
   fi
 fi
 
-RC=0
-if has_nm; then
-  info "Backend: NetworkManager (roaming dinamis)"
-  connect_via_nm "$SSID" "$PSK" "$IP_MODE" "$STATIC_IP" "$GATEWAY" "$DNS_RAW" || RC=$?
+# Backend selection
+echo ""
+if has_nm && nm_manages_iface "$IFACE"; then
+  info "Backend: NetworkManager (default Mint — tidak menyentuh netplan)"
+  apply_via_nm "$IP_MODE" "${IPS[@]+"${IPS[@]}"}"
 else
-  info "Backend: Headless Netplan/networkd"
-  connect_via_netplan "$SSID" "$PSK" "$IP_MODE" "$STATIC_IP" "$GATEWAY" "$DNS_RAW" || RC=$?
+  if interface_is_wifi "$IFACE"; then
+    die "Interface $IFACE adalah Wi-Fi dan tidak dikelola NM. Gunakan wifi.sh."
+  fi
+  if ! is_physical_interface "$IFACE"; then
+    die "Interface $IFACE bukan physical NIC."
+  fi
+  info "Backend: netplan/networkd"
+  apply_via_netplan "$IP_MODE" "${IPS[@]+"${IPS[@]}"}"
 fi
 
 echo ""
-show_current_wifi
-echo "=== Uji Koneksi ==="
-ping -c 2 -W 3 1.1.1.1 || true
-
-exit "$RC"
+show_status "$IFACE"
+echo ""
+ok "Selesai. Log: $LOG_FILE"
