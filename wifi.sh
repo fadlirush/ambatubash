@@ -419,6 +419,7 @@ sanitize_label() {
 }
 
 # Arrow-key picker pure bash. Echo index ke stdout.
+# Arrow-key picker pure bash. Menu → stderr, hasil (index) → stdout.
 pick_arrow() {
   local prompt="$1"; shift
   local -a items=("$@")
@@ -426,24 +427,25 @@ pick_arrow() {
   (( n > 0 )) || return 1
   local sel=0 key rest lines=0 i
 
-  tput civis 2>/dev/null || true
+  # Semua output menu ke stderr, karena caller pakai $(pick_arrow ...)
+  tput civis >&2 2>/dev/null || true
   while true; do
-    (( lines > 0 )) && printf '\033[%dA' "$lines"
-    printf '\033[2K%s\n' "$prompt"
+    (( lines > 0 )) && printf '\033[%dA' "$lines" >&2
+    printf '\033[2K%s\n' "$prompt" >&2
     for ((i=0; i<n; i++)); do
       if (( i == sel )); then
-        printf '\033[2K\033[7m ▶ %s \033[0m\n' "${items[$i]}"
+        printf '\033[2K\033[7m ▶ %s \033[0m\n' "${items[$i]}" >&2
       else
-        printf '\033[2K   %s\n' "${items[$i]}"
+        printf '\033[2K   %s\n' "${items[$i]}" >&2
       fi
     done
-    printf '\033[2K   [↑/↓ pilih, Enter konfirmasi, q batal]\n'
+    printf '\033[2K   [↑/↓ pilih, Enter konfirmasi, q batal]\n' >&2
     lines=$(( n + 2 ))
 
     IFS= read -rsn1 key || key=""
     case "$key" in
       $'\x1b')
-        IFS= read -rsn2 -t 0.05 rest || rest=""
+        IFS= read -rsn2 -t 0.1 rest || rest=""
         case "$rest" in
           '[A') (( sel > 0 )) && (( sel-- )) || true ;;
           '[B') (( sel < n-1 )) && (( sel++ )) || true ;;
@@ -452,11 +454,14 @@ pick_arrow() {
       ''|$'\n'|$'\r') break ;;
       k) (( sel > 0 )) && (( sel-- )) || true ;;
       j) (( sel < n-1 )) && (( sel++ )) || true ;;
-      q|Q) tput cnorm 2>/dev/null || true; printf '\033[%dB' "$lines"; return 1 ;;
+      q|Q)
+        tput cnorm >&2 2>/dev/null || true
+        printf '\033[%dA\033[J' "$lines" >&2   # bersihkan menu
+        return 1 ;;
     esac
   done
-  tput cnorm 2>/dev/null || true
-  printf '\033[%dB' "$lines"
+  tput cnorm >&2 2>/dev/null || true
+  printf '\033[%dA\033[J' "$lines" >&2   # kembali ke atas menu, bersihkan
   echo "$sel"
 }
 
