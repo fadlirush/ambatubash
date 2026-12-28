@@ -403,7 +403,11 @@ collect_ssids() {
         ssid = ""; sig = ""; sec = ""
       }
       /^BSS /          { flush(); next }
-      /^[ \t]*signal:/ { split($0, a, ":"); sig = a[2]; gsub(/[ \t]/,"",sig); sub(/ .*/,"",sig) }
+      /^[ \t]*signal:/ {
+        sig = $0
+        sub(/^[^:]*:[ \t]*/, "", sig)     # buang prefix "signal:"
+        sub(/[ \t]*dBm.*/, "", sig)        # buang satuan & sisa
+      }
       /^[ \t]*SSID:/   { sub(/^[ \t]*SSID:[ \t]*/,""); ssid = $0 }
       /RSN:/           { sec = "WPA2/3" }
       /WPA:/           { if (sec == "") sec = "WPA" }
@@ -465,6 +469,7 @@ pick_arrow() {
   echo "$sel"
 }
 
+declare -g SSID="" SEC=""
 # Set global SSID & SEC. Return 0 jika dipilih, 1 jika batal.
 pick_ssid() {
   local -a raw=("$@")
@@ -540,7 +545,7 @@ echo ""
 echo "=== Memilih SSID Wi-Fi ==="
 mapfile -t SSID_LIST < <(collect_ssids)
 
-SSID=""; SEC=""
+# SSID=""; SEC=""
 if (( ${#SSID_LIST[@]} > 0 )); then
   if ! pick_ssid "${SSID_LIST[@]}"; then
     echo "[!] Dibatalkan oleh user."
